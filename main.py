@@ -1,116 +1,97 @@
 #!/usr/bin/env python3
-"""Deliver entry.png to the make.fun output directory.
+"""Deliver the 6 December news-image entry to the grading output folder.
 
-The front page for Sunday 6 December 2026 sits beside this file as
-entry.png. Running the program copies it, byte for byte, into
-$MAKEFUN_OUTPUT_DIR (default /output) under the same name, and then
-proves the copy is good before reporting success:
-
-  1. the source must start with the eight-byte PNG signature;
-  2. the copy is staged in a temporary file in the output directory and
-     moved into place with os.replace, so a half-written file is never
-     visible at the final path;
-  3. the delivered file is made world-readable (mode 0644) after the
-     replace, because the grader runs as a different user and the
-     temporary file's default mode (0600) would leave it unreadable;
-  4. the delivered file is read back and its sha256 digest and size are
-     compared with the source; any mismatch exits non-zero;
-  5. the source must be at most 1 MiB, the competition's size limit;
-  6. the delivered file's mode is checked after the chmod, so a mode
-     other than 0644 fails loudly instead of silently leaving the
-     grader unable to read it.
-
-If the copy is interrupted before the staging file is moved into place,
-the leftover entry.png.part is removed again, so the output directory
-never keeps a partial staging file.
-
-Exit codes: 0 means entry.png was delivered and verified; 1 means the
-source was missing, did not start with the PNG signature, exceeded the
-1 MiB limit, was not left world-readable, or the delivered copy failed
-the digest/size comparison.
-
-No network, no randomness, no clock: the same input always produces the
-same output.
+The entry artwork is bundled next to this script as ``entry.png``.  This
+program checks that the bundled file really is a PNG inside the
+competition limits, then moves it into the output directory as
+``entry.png`` in a way the grader can read no matter which user it runs
+as.  The output directory comes from ``MAKEFUN_OUTPUT_DIR`` and falls
+back to ``/output`` when that variable is unset.
 """
 
 import hashlib
 import os
+import struct
 import sys
-from pathlib import Path
 
-PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
-CHUNK = 65536
-# RULES.txt: the image must be at most 1 MiB (1,048,576 bytes).
-MAX_BYTES = 1_048_576
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
+MAX_FILE_SIZE = 1024 * 1024          # 1 MiB
+MAX_SIDE = 1024                      # longest allowed width / height
+BUNDLED_NAME = "entry.png"
 
 
-def digest_and_size(path):
-    """Return (sha256 hex digest, byte size) for the file at path."""
-    hasher = hashlib.sha256()
-    total = 0
-    with open(path, "rb") as handle:
-        while True:
-            block = handle.read(CHUNK)
-            if not block:
-                break
-            hasher.update(block)
-            total += len(block)
-    return hasher.hexdigest(), total
+def bundled_path():
+    """Absolute path of the PNG shipped beside this script."""
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, BUNDLED_NAME)
+
+
+def read_ihdr_size(data):
+    """Return (width, height) from the PNG IHDR chunk.
+
+    A PNG starts with an 8-byte signature, then a 4-byte chunk length,
+    the 4-byte chunk type ``IHDR``, and finally the width and height as
+    two big-endian 32-bit integers.
+    """
+    if len(data) < 24:
+        raise ValueError("file too short to hold a PNG header")
+    if data[12:16] != b"IHDR":
+        raise ValueError("first chunk is not IHDR")
+    width, height = struct.unpack(">II", data[16:24])
+    return width, height
+
+
+def validate(data):
+    """Reject anything that is not a small, well-formed PNG."""
+    if data[:8] != PNG_MAGIC:
+        raise ValueError("bad PNG signature")
+    if len(data) > MAX_FILE_SIZE:
+        raise ValueError(
+            "file is %d bytes, over the %d-byte limit"
+            % (len(data), MAX_FILE_SIZE)
+        )
+    width, height = read_ihdr_size(data)
+    if width > MAX_SIDE or height > MAX_SIDE:
+        raise ValueError(
+            "image is %dx%d, over the %dx%d limit"
+            % (width, height, MAX_SIDE, MAX_SIDE)
+        )
+    return width, height
+
+
+def deliver(source_bytes, out_dir):
+    """Stage the bytes, atomically rename them, and make them readable."""
+    os.makedirs(out_dir, exist_ok=True)
+    final_path = os.path.join(out_dir, BUNDLED_NAME)
+    staging_path = final_path + ".part"
+    with open(staging_path, "wb") as handle:
+        handle.write(source_bytes)
+    # os.replace is atomic on one filesystem, so the grader never sees
+    # a half-written entry.png.
+    os.replace(staging_path, final_path)
+    # The grader reads as a different user, so the file must be
+    # world-readable.
+    os.chmod(final_path, 0o644)
+    return final_path
 
 
 def main():
-    source = Path(__file__).resolve().parent / "entry.png"
-    if not source.is_file():
-        print(f"error: {source} is missing", file=sys.stderr)
-        return 1
-
-    with open(source, "rb") as handle:
-        magic = handle.read(len(PNG_SIGNATURE))
-    if magic != PNG_SIGNATURE:
-        print("error: entry.png does not start with the PNG signature", file=sys.stderr)
-        return 1
-
-    source_size = source.stat().st_size
-    if source_size > MAX_BYTES:
-        print(f"error: entry.png is {source_size} bytes, over the 1 MiB limit",
-              file=sys.stderr)
-        return 1
-
-    out_dir = Path(os.environ.get("MAKEFUN_OUTPUT_DIR", "/output"))
-    out_dir.mkdir(parents=True, exist_ok=True)
-    target = out_dir / "entry.png"
-    staging = out_dir / "entry.png.part"
-
-    try:
-        with open(source, "rb") as src, open(staging, "wb") as dst:
-            while True:
-                block = src.read(CHUNK)
-                if not block:
-                    break
-                dst.write(block)
-            dst.flush()
-            os.fsync(dst.fileno())
-        os.replace(staging, target)
-        os.chmod(target, 0o644)
-        # Confirm the chmod took effect: the grader reads as another
-        # user, so a mode other than 0644 would leave it unreadable.
-        if os.stat(target).st_mode & 0o777 != 0o644:
-            print("error: delivered file is not world-readable (mode 0644)",
-                  file=sys.stderr)
-            return 1
-    finally:
-        # After a successful os.replace the staging path no longer
-        # exists; if the copy failed part-way, remove the partial file.
-        staging.unlink(missing_ok=True)
-
-    want = digest_and_size(source)
-    got = digest_and_size(target)
-    if want != got:
-        print(f"error: delivered file differs (source {want}, delivered {got})",
-              file=sys.stderr)
-        return 1
-
-    print(f"delivered {target} ({got[1]} bytes, sha256 {got[0]})")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+    with open(bundled_path(), "rb") as handle:
+        source_bytes = handle.read()
+    width, height = validate(source_bytes)
+    print("source: %s (%d bytes, %dx%d)"
+          % (BUNDLED_NAME, len(source_bytes), width, height))
+    source_digest = hashlib.sha256(source_bytes).hexdigest()
+    final_path = deliver(source_bytes, out_dir)
+    with open(final_path, "rb") as handle:
+        delivered = handle.read()
+    digest = hashlib.sha256(delivered).hexdigest()
+    if digest != source_digest:
+        raise ValueError("delivered file does not match the bundled source")
+    print("delivered: %s" % final_path)
+    print("sha256: %s" % digest)
+    print("size: %d" % len(delivered))
     return 0
 
 
